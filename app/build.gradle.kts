@@ -510,5 +510,5 @@ dependencies {
     // org.json ships inside the SDK, so the mockable android.jar stubs it out and
     // every parse silently returns null. The real implementation on the test
     // classpath is what lets the update manifest be parsed under test at all.
-    testImplementation("org.json:json:20260814")
+    testImplementation("org.json:json:20261213")
 }
