@@ -934,7 +934,8 @@ class VpnCoreCallSiteTest {
             "the monitor already had both transport names and threw the pair away",
             service.contains("NetworkTransition.reason(lastNetworkType, currentNetworkType)")
         )
-        assertTrue(service.contains("sendNetworkChangedCommand(forceReconnect = false, isCritical = true, reason = reason)"))
+        assertTrue(service.contains("sendNetworkChangedCommand(isCritical = true, reason = reason, target = currentNetwork)"))
+        assertTrue(service.contains("sendNetworkChangedCommand(isCritical = true, reason = reason, target = networksUp.inUse)"))
         // ControlSocketProtocol.command leaves a null field out; the
         // ControlSocketProtocolTest pins that half.
         assertTrue(
@@ -1939,11 +1940,12 @@ class VpnCoreCallSiteTest {
     @Test
     fun `the network named is the underlying one, never the VPN`() {
         val service = source("TiredVpnService.kt")
-        val lookup = bodyAfter(service, "private fun underlyingNetworkId(): String? = try {")
+        val lookup = bodyAfter(service, "private fun physicalNetwork(): UnderlyingNetwork.Candidate<Network>? = try {")
         assertTrue(lookup.contains("UnderlyingNetwork.choose(trackedUnderlyingNetwork, cm.activeNetwork, all)"))
         assertTrue("a VPN is marked as one", lookup.contains("caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)"))
         assertTrue(lookup.contains("!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)"))
-        assertTrue("none is left out, not sent as 0", lookup.contains("UnderlyingNetwork.wireId(chosen?.handle)"))
+        assertTrue("none is left out, not sent as 0", service.contains("underlyingNetworkId(): String? = UnderlyingNetwork.wireId(physicalNetwork()?.handle)"))
+        assertTrue(bodyAfter(service, "private fun startActiveNetworkMonitor() {").contains("val physical = physicalNetwork()"))
     }
 
     /** Every change to the callback's ranking reaches what network_changed names. */
@@ -2022,7 +2024,10 @@ class VpnCoreCallSiteTest {
         val service = source("TiredVpnService.kt")
         val schedule = bodyAfter(service, "private fun scheduleInterfaceRebuild(family: String) {")
         assertTrue(schedule.contains("interfaceAddressesStale = true"))
-        assertTrue(schedule.contains("if (interfaceAddressesStale) sendNetworkChangedCommand(forceReconnect = true)"))
+        assertTrue(schedule.contains("if (interfaceAddressesStale) sendNetworkChangedCommand(forceReconnect = true, addressRepair = true)"))
+        val repair = bodyAfter(service, "private fun sendNetworkChangedCommand(")
+        assertTrue(repair.contains("if (addressRepair && !interfaceAddressesStale) return@withLock"))
+        assertTrue(repair.contains("channel.send(\"\"\"{\"command\":\"set_fd\"}\"\"\", newVpnFd.fileDescriptor)"))
 
         val change = bodyAfter(service, "private fun sendNetworkChangedCommand(")
         assertTrue(

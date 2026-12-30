@@ -21,7 +21,6 @@
 
         <!-- Logo -->
         <ImageView
-            android:id="@+id/logoImage"
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:src="@drawable/ic_sloth_logo"
@@ -68,6 +67,7 @@
 
             <com.google.android.material.imageview.ShapeableImageView
                 android:id="@+id/mascotImage"
+                tools:viewBindingType="android.widget.ImageView"
                 android:layout_width="180dp"
                 android:layout_height="180dp"
                 android:src="@drawable/sloth_disconnected"
@@ -75,17 +75,6 @@
                 android:background="@color/mascot_circle_background"
                 app:shapeAppearanceOverlay="@style/CircleImageStyle"
                 android:contentDescription="@string/sloth_mascot" />
-
-            <!-- Looping muted video shown while connecting; circle-clipped in code. -->
-            <androidx.media3.ui.PlayerView
-                android:id="@+id/mascotVideo"
-                android:layout_width="180dp"
-                android:layout_height="180dp"
-                android:background="@color/mascot_circle_background"
-                android:visibility="gone"
-                app:surface_type="texture_view"
-                app:use_controller="false"
-                app:resize_mode="zoom" />
 
         </FrameLayout>
 
@@ -180,6 +169,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:id="@+id/locationLabel"
                     android:text="@string/current_location"
                     android:textColor="@color/text_hint"
                     android:textSize="14sp" />

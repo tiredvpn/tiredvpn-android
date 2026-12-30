@@ -129,7 +129,11 @@ class ServerListActivity : BaseActivity() {
     private fun repaintList() {
         val servers = ServerRepository.getServers(this)
         val activeServer = ServerRepository.getActiveServer(this)
-        adapter.updateList(servers, activeServer?.id, poolIdsFor(servers, activeServer))
+        val pool = poolIdsFor(servers, activeServer)
+        binding.allLocationsHeader.text = if (pool.size > 1) {
+            getString(R.string.pool_title, pool.size) + "\n" + getString(R.string.pool_help)
+        } else getString(R.string.all_locations)
+        adapter.updateList(servers, activeServer?.id, pool)
     }
 
     /** Ids of the servers the core may fail over between, active one included. */

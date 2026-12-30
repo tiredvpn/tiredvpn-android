@@ -1,0 +1,8 @@
+<resources>
+    <color name="home_surface">#F6FAF6</color>
+    <color name="home_container">#E4EEE9</color>
+    <color name="home_ink">#15201C</color>
+    <color name="home_muted">#465E55</color>
+    <color name="home_action">#006B50</color>
+    <color name="home_on_action">#FFFFFF</color>
+</resources>

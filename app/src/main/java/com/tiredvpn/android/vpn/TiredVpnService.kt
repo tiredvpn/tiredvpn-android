@@ -39,7 +39,6 @@ import kotlin.coroutines.EmptyCoroutineContext
 import org.json.JSONObject
 import android.system.Os
 import java.io.File
-import java.net.InetAddress
 
 class TiredVpnService : VpnService() {
 
@@ -397,6 +396,7 @@ class TiredVpnService : VpnService() {
      * old read-compare-assign on a plain Long allowed.
      */
     private val networkChangeGate = NetworkChangeGate()
+    @Volatile private var connectedNetworkId: String? = null
 
     /** Serializes the work behind the gate, not just the decision to do it. */
     private val networkChangeMutex = Mutex()
@@ -1242,41 +1242,13 @@ class TiredVpnService : VpnService() {
         // After VPN is established, DNS queries go through the tunnel (which doesn't work yet)
         setPhase(getString(R.string.phase_resolving))
         FileLogger.i(TAG, "STEP 0: Pre-resolving server hostname...")
-        val resolvedEndpoint = resolveServerEndpoint(config.serverEndpoint)
-        if (resolvedEndpoint == null) {
-            throw RuntimeException("Failed to resolve server hostname: ${config.serverEndpoint}")
-        }
-        FileLogger.i(TAG, "STEP 0: Resolved ${config.serverEndpoint} -> $resolvedEndpoint")
-
-        // 0b. Resolve the rest of the failover pool on the same raw network.
-        // A pool member is dialled only after the active one stopped working,
-        // by which time DNS through the tunnel is exactly what is broken - so
-        // the names have to be turned into addresses here or not at all.
-        val pool = ArrayList<VpnConfig>()
-        val resolvedPool = HashMap<String, String>()
-        pool.add(config)
-        resolvedPool[config.id] = resolvedEndpoint
-        for (member in ServerPoolConfig.selectPool(ServerRepository.getServers(this), config)) {
-            if (member.id == config.id) continue
-            // InetAddress.getAllByName has no timeout of its own, so the guard
-            // is between resolutions rather than around one: a pool of five
-            // behind a dead resolver must not spend the whole attempt here.
-            if (deadline.isExpired(System.currentTimeMillis())) {
-                FileLogger.w(TAG, "Pool member ${member.name} left out: connect budget spent while resolving")
-                break
-            }
-            val resolved = resolveServerEndpoint(member.serverEndpoint)
-            if (resolved == null) {
-                // Left out rather than passed through as a name: an
-                // unresolvable candidate is a connect cycle the core would
-                // spend before reaching one that works.
-                FileLogger.w(TAG, "Pool member ${member.name} left out: cannot resolve ${member.serverEndpoint}")
-                continue
-            }
-            pool.add(member)
-            resolvedPool[member.id] = resolved
-        }
-        val poolConfigPath = preparePoolConfig(config, pool, resolvedPool)
+        val candidates = ServerPoolConfig.selectPool(ServerRepository.getServers(this), config)
+        val resolved = PoolResolver.resolve(candidates, deadline.budgetMs(System.currentTimeMillis(), 3000L))
+        val (dialConfig, resolvedEndpoint) = resolved.firstOrNull()
+            ?: throw RuntimeException("Failed to resolve server hostname for any pool member")
+        FileLogger.i(TAG, "STEP 0: Resolved ${resolved.size}/${candidates.size}, backup=${dialConfig.id != config.id}")
+        val poolConfigPath = preparePoolConfig(dialConfig, resolved.map { it.first },
+            resolved.associate { (member, endpoint) -> member.id to endpoint })
 
         // 1a. Take ownership of the process-wide core and protect server
         // before creating either. A teardown from the attempt we superseded
@@ -1293,7 +1265,7 @@ class TiredVpnService : VpnService() {
         // 1b. Start tiredvpn with control socket (using resolved IP)
         setPhase(getString(R.string.phase_starting_core))
         FileLogger.i(TAG, "STEP 1b: Starting tiredvpn process...")
-        startTiredVpnProcess(config, resolvedEndpoint, controlPath, protectPath, poolConfigPath)
+        startTiredVpnProcess(dialConfig, resolvedEndpoint, controlPath, protectPath, poolConfigPath)
         FileLogger.i(TAG, "STEP 1b: Process started")
 
         // 2. Wait for socket and connect
@@ -1928,49 +1900,6 @@ class TiredVpnService : VpnService() {
         protectServerJob = null
     }
 
-    /**
-     * Resolve server hostname to IP address BEFORE VPN is established.
-     * This is critical because after VPN is up, DNS queries go through the tunnel.
-     * Returns "ip:port" or null on failure.
-     */
-    private suspend fun resolveServerEndpoint(endpoint: String): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                // Parse host:port, and decide whether a lookup is needed at all.
-                val plan = EndpointResolution.plan(endpoint)
-                if (plan is EndpointResolution.Plan.Malformed) {
-                    FileLogger.e(TAG, "Invalid endpoint format: $endpoint")
-                    return@withContext null
-                }
-                if (plan is EndpointResolution.Plan.AlreadyLiteral) {
-                    FileLogger.d(TAG, "Endpoint is already an IP: $endpoint")
-                    return@withContext plan.endpoint
-                }
-                val resolve = plan as EndpointResolution.Plan.Resolve
-                val host = resolve.host
-                val port = resolve.port
-
-                // Resolve hostname to IP
-                FileLogger.d(TAG, "Resolving hostname: $host")
-                val addresses = InetAddress.getAllByName(host)
-                if (addresses.isEmpty()) {
-                    FileLogger.e(TAG, "No addresses found for: $host")
-                    return@withContext null
-                }
-
-                // Prefer IPv4
-                val ipv4 = addresses.find { it is java.net.Inet4Address }
-                val ip = (ipv4 ?: addresses[0]).hostAddress
-
-                FileLogger.i(TAG, "Resolved $host -> $ip")
-                "$ip:$port"
-            } catch (e: Exception) {
-                FileLogger.e(TAG, "DNS resolution failed for $endpoint", e)
-                null
-            }
-        }
-    }
-
     private fun startTiredVpnProcess(
         config: VpnConfig,
         serverEndpoint: String,
@@ -2194,6 +2123,7 @@ class TiredVpnService : VpnService() {
 
             FileLogger.i(TAG, "connectToControlSocket: sending 'connect' command, network_id=${networkId ?: "(none)"}")
             channel.send(connectCmd)
+            connectedNetworkId = networkId
             FileLogger.d(TAG, "connectToControlSocket: 'connect' sent, waiting for response...")
 
             // Read the response, stepping over any asynchronous event that got
@@ -2519,7 +2449,7 @@ class TiredVpnService : VpnService() {
                     is VpnState.Connected -> {
                         // Both families can ask for a rebuild from one
                         // answer; the first rebuild serves the second.
-                        if (interfaceAddressesStale) sendNetworkChangedCommand(forceReconnect = true)
+                        if (interfaceAddressesStale) sendNetworkChangedCommand(forceReconnect = true, addressRepair = true)
                         return@launch
                     }
                     is VpnState.Disconnected -> return@launch
@@ -2729,7 +2659,9 @@ class TiredVpnService : VpnService() {
                                     val error = json.optString("error", "unknown")
                                     FileLogger.e(TAG, "Error from Go: $error")
                                     // Trigger reconnect on certain errors
-                                    if (error.contains("reconnect", ignoreCase = true) ||
+                                    if (error.contains("hot-swap", ignoreCase = true) ||
+                                        error.contains("not waiting for fd", ignoreCase = true) ||
+                                        error.contains("reconnect", ignoreCase = true) ||
                                         error.contains("failed", ignoreCase = true) ||
                                         error.contains("timeout", ignoreCase = true) ||
                                         error.contains("connection", ignoreCase = true)) {
@@ -2937,7 +2869,9 @@ class TiredVpnService : VpnService() {
      * leaves on now - Network.getNetworkHandle() in decimal - or null when
      * there is none, and the field is left out. See [UnderlyingNetwork].
      */
-    private fun underlyingNetworkId(): String? = try {
+    private fun underlyingNetworkId(): String? = UnderlyingNetwork.wireId(physicalNetwork()?.handle)
+
+    private fun physicalNetwork(): UnderlyingNetwork.Candidate<Network>? = try {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         // allNetworks is deprecated for callback-based tracking, which the
         // service does too ([trackedUnderlyingNetwork]); this is the one call
@@ -2959,8 +2893,7 @@ class TiredVpnService : VpnService() {
                 ),
             )
         }
-        val chosen = UnderlyingNetwork.choose(trackedUnderlyingNetwork, cm.activeNetwork, all)
-        UnderlyingNetwork.wireId(chosen?.handle)
+        UnderlyingNetwork.choose(trackedUnderlyingNetwork, cm.activeNetwork, all)
     } catch (e: Exception) {
         FileLogger.w(TAG, "network_id: could not read the networks: ${e.message}")
         null
@@ -3070,7 +3003,8 @@ class TiredVpnService : VpnService() {
 
                 // Grace period: after fresh connection NetworkCallback fires onAvailable
                 // for all existing networks immediately — suppress spurious reconnect signals
-                if (needsReconnect && !hadNetworkLoss && System.currentTimeMillis() - connectionTime < 5_000L) {
+                val initialReplay = connectedNetworkId == null || connectedNetworkId == inUse?.networkHandle?.toString()
+                if (needsReconnect && !hadNetworkLoss && initialReplay && System.currentTimeMillis() - connectionTime < 5_000L) {
                     FileLogger.d(TAG, "onAvailable: Within 5s grace period post-connect, suppressing spurious reconnect")
                     return
                 }
@@ -3105,8 +3039,10 @@ class TiredVpnService : VpnService() {
                         FileLogger.w(TAG, "onAvailable: Go process is DEAD, forcing full reconnect with cleanup")
                         handleControlSocketBroken()
                     } else {
-                        // Process is alive - try graceful reconnect
-                        triggerReconnectAfterNetworkRecovery()
+                        val reason = NetworkTransition.reason(
+                            previousKind?.wireName.orEmpty(), networksUp.inUseKind?.wireName.orEmpty()
+                        )
+                        triggerReconnectAfterNetworkRecovery(inUse, reason)
                     }
                 }
             }
@@ -3149,7 +3085,7 @@ class TiredVpnService : VpnService() {
                             (if (reason.isEmpty()) "" else ", reason=$reason") + " ==="
                     )
                     if (_state.value is VpnState.Connected) {
-                        sendNetworkChangedCommand(forceReconnect = false, isCritical = true, reason = reason)
+                        sendNetworkChangedCommand(isCritical = true, reason = reason, target = networksUp.inUse)
                     }
                     return
                 }
@@ -3420,18 +3356,10 @@ class TiredVpnService : VpnService() {
 
             while (isActive) {
                 try {
-                    val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-                    val currentNetwork = cm.activeNetwork
-                    val capabilities = currentNetwork?.let { cm.getNetworkCapabilities(it) }
-
-                    // Determine network type
-                    val currentNetworkType = when {
-                        capabilities == null -> "none"
-                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
-                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-                        else -> "other"
-                    }
+                    // Do not mistake our own replacement TUN for another handover.
+                    val physical = physicalNetwork()
+                    val currentNetwork = physical?.network
+                    val currentNetworkType = physical?.kind?.wireName ?: "none"
 
                     // Detect network changes
                     val networkChanged = currentNetwork != lastActiveNetwork
@@ -3461,11 +3389,9 @@ class TiredVpnService : VpnService() {
                             val reason = NetworkTransition.reason(lastNetworkType, currentNetworkType)
                             FileLogger.i(TAG, "ACTIVE MONITOR: Network SWITCHED - sending network_changed" +
                                 if (reason.isEmpty()) "" else " (reason=$reason)")
-                            // Give NetworkCallback 500ms to handle it first
-                            delay(500)
-                            // Only trigger if still connected (NetworkCallback might have handled it)
+                            // The gate coalesces callback and poll by destination.
                             if (_state.value is VpnState.Connected) {
-                                sendNetworkChangedCommand(forceReconnect = false, isCritical = true, reason = reason)
+                                sendNetworkChangedCommand(isCritical = true, reason = reason, target = currentNetwork)
                             }
                         }
                         // Network disappeared (was not null, now null)
@@ -3596,7 +3522,7 @@ class TiredVpnService : VpnService() {
      * This handles both the case when connection is still "alive" (but broken)
      * and when it's already in error state.
      */
-    private fun triggerReconnectAfterNetworkRecovery() {
+    private fun triggerReconnectAfterNetworkRecovery(target: Network? = null, reason: String = "") {
         // Guard: skip if reconnect already in progress
         if (isReconnecting) {
             FileLogger.d(TAG, "triggerReconnectAfterNetworkRecovery: reconnect in progress, skipping")
@@ -3619,7 +3545,7 @@ class TiredVpnService : VpnService() {
 
                 // Connection is "alive" and interface is valid - try to refresh it
                 FileLogger.i(TAG, "Connected state - sending network_changed command")
-                sendNetworkChangedCommand(forceReconnect = true)
+                sendNetworkChangedCommand(forceReconnect = true, reason = reason, target = target)
             }
             is VpnState.Error -> {
                 // Already in error state - trigger full reconnect
@@ -3687,6 +3613,8 @@ class TiredVpnService : VpnService() {
         forceReconnect: Boolean = false,
         isCritical: Boolean = false,
         reason: String = "",
+        target: Network? = null,
+        addressRepair: Boolean = false,
     ) {
         // Guard: skip if reconnect already in progress to prevent race conditions in Go
         if (isReconnecting) {
@@ -3715,7 +3643,7 @@ class TiredVpnService : VpnService() {
         // comparing and assigning a plain Long in three steps let both through
         // for one event, and each then built its own ParcelFileDescriptor and
         // handed the core a competing TUN fd.
-        if (!networkChangeGate.tryEnter(now, connectionTime, bypassDebounce)) {
+        if (!networkChangeGate.tryEnter(now, connectionTime, bypassDebounce, target?.networkHandle)) {
             FileLogger.d(TAG, "Ignoring network change - debounced or claimed by another reporter")
             return
         }
@@ -3725,6 +3653,7 @@ class TiredVpnService : VpnService() {
           // forced event may legitimately arrive while the previous one is
           // still swapping interfaces.
           networkChangeMutex.withLock {
+            if (addressRepair && !interfaceAddressesStale) return@withLock
             try {
                 FileLogger.i(TAG, "=== NETWORK CHANGED ===")
 
@@ -3835,8 +3764,14 @@ class TiredVpnService : VpnService() {
                 interfaceAddressesStale = false
                 FileLogger.i(TAG, "VPN interface swapped atomically")
 
-                // Send network_changed command with new fd
-                sendNetworkChangedWithFd(newVpnFd.fd, reason)
+                if (addressRepair) {
+                    // The relay already negotiated this lease. The event reader
+                    // owns the response; a second handshake can change it again.
+                    val channel = controlChannel ?: error("no control channel")
+                    channel.send("""{"command":"set_fd"}""", newVpnFd.fileDescriptor)
+                } else {
+                    sendNetworkChangedWithFd(newVpnFd.fd, reason)
+                }
 
                 // NOW close the old interface, AFTER the new one is active -
                 // and with it anything else an earlier attempt left behind.

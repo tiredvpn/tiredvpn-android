@@ -237,7 +237,11 @@
     <string name="import_accepted_formats">Accepted: one or more tired:// links, a server JSON, a JSON array of servers, or base64 of any of those.</string>
     <string name="import_external_warning">\u26a0 This configuration came from outside the app (a link, another app, or adb). Import it only if you trust the source.</string>
     <string name="import_clipboard_nothing">Clipboard has no tired:// link or config</string>
-    <string name="pool_active">Fails over to %1$d other server(s)</string>
+    <string name="pool_active">Preferred · %1$d backups</string>
+    <string name="pool_backup">Backup %1$d</string>
+    <string name="pool_title">Automatic failover · %1$d servers</string>
+    <string name="pool_preferred">Preferred: %1$s</string>
+    <string name="pool_help">If a server stops responding, Tired tries the next one automatically. Tap a server to try it first.</string>
     <string name="pool_alone">No failover: this is the only configured server</string>
 
     <!-- Form validation -->

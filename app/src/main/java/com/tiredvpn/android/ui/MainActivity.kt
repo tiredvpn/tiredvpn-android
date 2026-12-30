@@ -16,13 +16,7 @@ import android.util.Log
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
-import android.graphics.Outline
-import androidx.annotation.OptIn
-import androidx.media3.common.MediaItem
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
+import android.animation.ValueAnimator
 import android.widget.ProgressBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,7 +44,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-@OptIn(UnstableApi::class)
 class MainActivity : BaseActivity() {
 
     companion object {
@@ -78,10 +71,8 @@ class MainActivity : BaseActivity() {
     private var currentPhase: String = ""
     private var phaseAnimJob: Job? = null
 
-    // ExoPlayer for the looping muted mascot video shown while Connecting. Created
-    // lazily on first need, released in onDestroy. Volume is forced to 0 (the asset
-    // has no audio track either, so this is belt-and-suspenders).
-    private var mascotPlayer: ExoPlayer? = null
+    private var mascotMotion: ValueAnimator? = null
+    private val stretchEnd = .70f
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -138,6 +129,18 @@ class MainActivity : BaseActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         setupWindowInsets(binding.rootLayout)
+        if (!TvUtils.isTv(this)) {
+            val light = ContextCompat.getColor(this, R.color.home_surface).let {
+                androidx.core.graphics.ColorUtils.calculateLuminance(it) > .5
+            }
+            androidx.core.view.WindowCompat.getInsetsController(window, binding.rootLayout).apply {
+                isAppearanceLightStatusBars = light
+                isAppearanceLightNavigationBars = light
+            }
+        }
+        sloth.prepare(this)
+        binding.mascotImage.setImageDrawable(sloth)
+        lifecycleScope.launch { sloth.load(applicationContext) }
 
         updateManager = UpdateManager(this)
 
@@ -147,7 +150,6 @@ class MainActivity : BaseActivity() {
             startActivity(Intent(this, WelcomeActivity::class.java))
         }
 
-        setupMascotVideoClip()
         requestNotificationPermission()
         requestBatteryOptimizationExemption()
         setupListeners()
@@ -224,9 +226,7 @@ class MainActivity : BaseActivity() {
         // Don't keep the phase ticker running in the background; observeVpnState's
         // collector restarts it via updateUI() when we return to STARTED.
         stopPhaseAnimation()
-        // Don't burn CPU decoding video while not visible; updateUI() resumes it
-        // when we return to a Connecting state.
-        mascotPlayer?.playWhenReady = false
+        stopMascotMotion()
         super.onStop()
     }
 
@@ -234,50 +234,66 @@ class MainActivity : BaseActivity() {
         // A dialog still attached to a dying window is a WindowLeaked in the
         // log and a frozen screen for the user on the way back.
         dismissProgressDialog()
-        mascotPlayer?.release()
-        mascotPlayer = null
         super.onDestroy()
     }
 
-    /**
-     * Clip the connecting video to the same circle as the static mascot. PlayerView
-     * doesn't clip its surface on its own, so we drive it via an outline provider on
-     * the texture_view-backed PlayerView.
-     */
-    private fun setupMascotVideoClip() {
-        binding.mascotVideo.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setOval(0, 0, view.width, view.height)
+    private val sloth = SlothDrawable()
+    private var level = 0f
+    private var targetLevel = 0f
+
+    private fun animateSloth(target: Float) {
+        if (targetLevel == target && mascotMotion?.isRunning == true) return
+        stopMascotMotion()
+        targetLevel = target
+        val waiting = target == stretchEnd
+        if ((!waiting && level == target) || (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) {
+            level = target
+            sloth.seek(level)
+            return
+        }
+        val travel = (kotlin.math.abs(level - target) * if (target < level) 1750 else 4300).toLong()
+        // Play the wake-up once. Only the raised-paw stretch repeats during negotiation.
+        val motion = ValueAnimator.ofFloat(level, target).apply {
+            duration = travel.coerceAtLeast(1L)
+            addUpdateListener {
+                level = it.animatedValue as Float
+                sloth.seek(level)
+            }
+            if (waiting) {
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        val stretch = ValueAnimator.ofFloat(stretchEnd, .51f).apply {
+                            duration = 1450L
+                            repeatMode = ValueAnimator.REVERSE
+                            repeatCount = ValueAnimator.INFINITE
+                            addUpdateListener {
+                                level = it.animatedValue as Float
+                                sloth.seek(level)
+                            }
+                        }
+                        mascotMotion = stretch
+                        stretch.start()
+                    }
+                })
             }
         }
-        binding.mascotVideo.clipToOutline = true
+        mascotMotion = motion
+        motion.start()
     }
 
-    /** Lazily create the looping, muted player bound to the mascot video view. */
-    private fun ensureMascotPlayer(): ExoPlayer {
-        mascotPlayer?.let { return it }
-        val player = ExoPlayer.Builder(this).build().apply {
-            setMediaItem(MediaItem.fromUri("android.resource://$packageName/${R.raw.sloth_connecting}"))
-            repeatMode = Player.REPEAT_MODE_ALL
-            volume = 0f
-            prepare()
+    private fun stopMascotMotion() {
+        mascotMotion?.removeAllListeners()
+        mascotMotion?.cancel()
+        mascotMotion = null
+    }
+
+    private fun renderAction(label: Int) {
+        if (TvUtils.isTv(this)) return
+        binding.connectButton.apply {
+            setText(label)
+            setIconTintResource(R.color.home_on_action)
+            setBackgroundColor(ContextCompat.getColor(context, R.color.home_action))
         }
-        binding.mascotVideo.player = player
-        mascotPlayer = player
-        return player
-    }
-
-    private fun startMascotVideo() {
-        binding.mascotVideo.visibility = View.VISIBLE
-        ensureMascotPlayer().playWhenReady = true
-    }
-
-    private fun stopMascotVideo() {
-        mascotPlayer?.let {
-            it.playWhenReady = false
-            it.seekTo(0)
-        }
-        binding.mascotVideo.visibility = View.GONE
     }
 
     private fun checkConnectOnLaunch() {
@@ -312,7 +328,16 @@ class MainActivity : BaseActivity() {
 
     private fun updateServerInfo() {
         val config = ServerRepository.getActiveServer(this)
+        countryFetchJob?.cancel()
+        binding.serverFlag.text = "🌐"
+        binding.locationLabel.setText(R.string.current_location)
         if (config != null) {
+            val pool = com.tiredvpn.android.vpn.ServerPoolConfig.selectPool(ServerRepository.getServers(this), config)
+            if (pool.size > 1) {
+                binding.locationLabel.text = getString(R.string.pool_title, pool.size)
+                binding.serverName.text = getString(R.string.pool_preferred, config.name.ifEmpty { config.serverAddress })
+                return
+            }
             // Show server address initially
             binding.serverName.text = config.name.ifEmpty { config.serverAddress }
 
@@ -425,15 +450,14 @@ class MainActivity : BaseActivity() {
                 binding.connectButton.setIconTintResource(R.color.text_primary_dark)
                 binding.connectButton.setBackgroundColor(ContextCompat.getColor(this, R.color.button_background))
                 // Update mascot to sleeping/disconnected
-                stopMascotVideo()
-                binding.mascotImage.setImageResource(R.drawable.sloth_disconnected)
+                stopMascotMotion()
+                animateSloth(0f)
             }
             is VpnState.Connecting -> {
                 // statusText is driven by the animated phase ticker (rotating dots +
                 // the current phase such as "Resolving server", "Handshake", …).
                 startPhaseAnimation()
-                // Play the looping sloth video over the static mascot.
-                startMascotVideo()
+                animateSloth(stretchEnd)
                 binding.statusHint.text = "" // Clear text but keep space
                 binding.statusHint.visibility = View.INVISIBLE
                 binding.connectButton.setIconTintResource(R.color.connecting)
@@ -444,8 +468,7 @@ class MainActivity : BaseActivity() {
                 // Dark green background with white icon
                 binding.connectButton.setIconTintResource(R.color.text_primary_dark)
                 binding.connectButton.setBackgroundColor(ContextCompat.getColor(this, R.color.connected_button_background))
-                stopMascotVideo()
-                binding.mascotImage.setImageResource(R.drawable.sloth_connected)
+                animateSloth(1f)
 
                 // Show latency and strategy in hint (no server name - it's in the card below)
                 val latencyText = if (state.latencyMs > 0) "${state.latencyMs}ms" else ""
@@ -455,16 +478,21 @@ class MainActivity : BaseActivity() {
                 binding.statusHint.visibility = View.VISIBLE
             }
             is VpnState.Error -> {
-                stopMascotVideo()
+                stopMascotMotion()
                 binding.statusText.text = getString(R.string.disconnected)
                 binding.statusHint.text = state.message
                 binding.statusHint.visibility = View.VISIBLE
                 binding.connectButton.setIconTintResource(R.color.error)
                 binding.connectButton.setBackgroundColor(ContextCompat.getColor(this, R.color.button_background))
 
-                // Ошибка видна в statusHint, отдельный диалог не нужен
+                animateSloth(0f)
             }
         }
+        renderAction(when (state) {
+            is VpnState.Connected -> R.string.disconnect
+            is VpnState.Connecting -> R.string.cancel
+            else -> R.string.connect
+        })
     }
 
     private fun connect() {
@@ -557,6 +585,7 @@ class MainActivity : BaseActivity() {
         binding.statusHint.visibility = View.INVISIBLE
         binding.connectButton.setIconTintResource(R.color.connecting)
         binding.connectButton.setBackgroundColor(ContextCompat.getColor(this, R.color.button_background))
+        renderAction(R.string.cancel)
     }
 
     /**
