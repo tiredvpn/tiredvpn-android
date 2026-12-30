@@ -10,6 +10,23 @@ import java.util.concurrent.atomic.AtomicInteger
 class NetworkEventGateTest {
 
     @Test
+    fun `poll does not repeat a callback handover but reverse switch is immediate`() {
+        val gate = NetworkChangeGate()
+        assertTrue(gate.tryEnter(100_000, 99_900, true, 12L))
+        assertFalse(gate.tryEnter(102_000, 99_900, true, 12L))
+        assertTrue(gate.tryEnter(102_001, 99_900, true, 13L))
+        assertTrue(gate.tryEnter(102_002, 99_900, true, 12L))
+    }
+
+    @Test
+    fun `forced address repair and later handovers are not suppressed`() {
+        val gate = NetworkChangeGate()
+        assertTrue(gate.tryEnter(100_000, 0, true, 12L))
+        assertTrue(gate.tryEnter(100_100, 0, true))
+        assertTrue(gate.tryEnter(103_500, 0, true, 12L))
+    }
+
+    @Test
     fun `the first event passes`() {
         val gate = NetworkChangeGate()
         assertTrue(gate.tryEnter(now = 100_000, connectedAt = 0, bypassDebounce = false))

@@ -35,7 +35,9 @@ class ServerAdapter(
     private var poolIds: Set<String> = emptySet()
 
     fun updateList(newServers: List<VpnConfig>, newActiveId: String?, newPoolIds: Set<String> = emptySet()) {
-        servers = newServers
+        // Keep the order supplied by selectPool, even while filtering the rows.
+        val order = newPoolIds.withIndex().associate { it.value to it.index }
+        servers = newServers.sortedBy { order[it.id] ?: Int.MAX_VALUE }
         activeServerId = newActiveId
         poolIds = newPoolIds
         notifyDataSetChanged()
@@ -136,22 +138,13 @@ class ServerAdapter(
             }
         }
 
-        /**
-         * Say how far the connection can move on its own, on the active row and
-         * nowhere else.
-         *
-         * The per-row "in the failover pool" badge is gone with the rule that
-         * made it worth saying. It marked the subset sharing the active
-         * server's secret, back when that was the subset the core would switch
-         * between; now every configured server is, so the badge would sit on
-         * every row and tell the user nothing. The one number that still
-         * carries information is how many there are, which belongs on the
-         * active row.
-         */
+        /** Show configured priority, not the current live endpoint. */
         private fun bindPoolLabel(server: VpnConfig) {
             val label = binding.poolLabel
             val context = binding.root.context
             when {
+                server.id != activeServerId && server.id in poolIds ->
+                    label.text = context.getString(R.string.pool_backup, poolIds.indexOf(server.id))
                 server.id != activeServerId -> {
                     label.visibility = View.GONE
                     return

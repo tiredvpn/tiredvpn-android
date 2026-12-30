@@ -323,8 +323,8 @@ android {
         applicationId = "com.tiredvpn.android"
         minSdk = 24
         targetSdk = 37  // Android 16 QPR
-        versionCode = 28
-        versionName = "1.11.4"
+        versionCode = 29
+        versionName = "1.11.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -486,10 +486,6 @@ dependencies {
 
     // WorkManager for VPN watchdog
     implementation("androidx.work:work-runtime-ktx:2.12.0")
-
-    // Looping muted mascot video on the connecting screen
-    implementation("androidx.media3:media3-exoplayer:1.11.0")
-    implementation("androidx.media3:media3-ui:1.11.0")
 
     // OkHttp for update checking
     implementation("com.squareup.okhttp3:okhttp:5.5.1")

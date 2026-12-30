@@ -7,6 +7,19 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.11.5] - 2026-12-30
+
+### Fixed
+
+- Android keeps VPN routes in place when the server assigns a new IPv4 or IPv6 address during a switch between Wi-Fi and mobile data.
+- The client resolves server names in parallel. If DNS fails for the preferred server, it can still try a backup without changing the saved preference.
+
+### Changed
+
+- The home screen shows the preferred server and the size of the failover pool. The server list identifies backups.
+- The original sloth wakes up and stretches while the VPN connects.
+- Updated the bundled TiredVPN core to v1.11.12.
+
 ## [1.11.4] - 2026-10-29
 
 ### Changed

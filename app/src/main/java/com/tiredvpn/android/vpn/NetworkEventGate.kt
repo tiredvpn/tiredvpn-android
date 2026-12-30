@@ -1,6 +1,6 @@
 package com.tiredvpn.android.vpn
 
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The single gate every "the network changed" signal passes through.
@@ -18,7 +18,8 @@ internal class NetworkChangeGate(
     private val postConnectQuietMs: Long = 3_000L,
 ) {
 
-    private val lastAccepted = AtomicLong(0)
+    private data class Claim(val time: Long, val target: Long?)
+    private val lastAccepted = AtomicReference(Claim(0, null))
 
     /**
      * @param now              current time
@@ -27,9 +28,13 @@ internal class NetworkChangeGate(
      *                         but still have to win the claim
      * @return true for the one caller allowed to act on this event
      */
-    fun tryEnter(now: Long, connectedAt: Long, bypassDebounce: Boolean): Boolean {
+    fun tryEnter(now: Long, connectedAt: Long, bypassDebounce: Boolean, target: Long? = null): Boolean {
         while (true) {
-            val previous = lastAccepted.get()
+            val claim = lastAccepted.get()
+            val previous = claim.time
+            // The poll can trail a callback by a full tick. Both are critical,
+            // but only a different destination merits another immediate TUN.
+            if (target != null && target == claim.target && now - previous < debounceMs) return false
             // A plain compare-and-set is not enough on its own: two threads
             // reporting the same event carry the same timestamp, and the
             // second one's CAS from 500_000 to 500_000 would succeed. The
@@ -41,12 +46,12 @@ internal class NetworkChangeGate(
             }
             // Whoever moves the marker owns the event; the loser re-reads and
             // finds the marker at or past its own timestamp.
-            if (lastAccepted.compareAndSet(previous, now)) return true
+            if (lastAccepted.compareAndSet(claim, Claim(now, target))) return true
         }
     }
 
     /** Last accepted event time, for logging. */
-    val lastAcceptedAt: Long get() = lastAccepted.get()
+    val lastAcceptedAt: Long get() = lastAccepted.get().time
 }
 
 /**
